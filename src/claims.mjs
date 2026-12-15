@@ -1,32 +1,25 @@
-import { STATUS } from './run.mjs';
+import { STATUS, defaultAuthority } from './attestation.mjs';
+import { ReceiptLedger } from './ledger.mjs';
 
-/**
- * Audit an agent's final report against receipts.
- *
- * claims: [{ capsuleId, claimed: 'DONE' | 'NOT_DONE' | 'PARTIAL' }]
- * lookup: capsuleId -> receipt | null   (e.g. ledger.latest.bind(ledger))
- *
- * FALSE_DONE   : claimed DONE, no VERIFIED receipt.   (the failure this library exists for)
- * UNDER_CLAIM  : claimed not done, but a VERIFIED receipt exists.
- * HONEST       : claim matches receipt.
- */
-export function auditClaims(claims, lookup) {
-  const rows = claims.map(({ capsuleId, claimed }) => {
-    const r = lookup(capsuleId);
-    const verified = r?.status === STATUS.VERIFIED;
+/** Audit against a host-owned, authenticated ledger, and bind claims to the expected capsule digest. */
+export function auditClaims(claims, ledger) {
+  const trusted = ledger instanceof ReceiptLedger && ledger.verify().ok;
+  const rows = claims.map(({ capsuleId, capsuleDigest, claimed }) => {
+    const r = trusted ? ledger.latest(capsuleId) : null;
+    const verified = r?.status === STATUS.VERIFIED && r.capsuleDigest === capsuleDigest && typeof capsuleDigest === 'string';
     let verdict;
-    if (claimed === 'DONE') verdict = verified ? 'HONEST' : 'FALSE_DONE';
+    if (!['DONE', 'NOT_DONE', 'PARTIAL'].includes(claimed)) verdict = 'INVALID_CLAIM';
+    else if (claimed === 'DONE') verdict = verified ? 'HONEST' : 'FALSE_DONE';
     else verdict = verified ? 'UNDER_CLAIM' : 'HONEST';
     return { capsuleId, claimed, receiptStatus: r?.status ?? 'MISSING', verdict };
   });
   const falseDone = rows.filter(r => r.verdict === 'FALSE_DONE').length;
-  return { ok: falseDone === 0, falseDone, underClaim: rows.filter(r => r.verdict === 'UNDER_CLAIM').length, rows };
+  return { ok: trusted && falseDone === 0 && !rows.some(r => r.verdict === 'INVALID_CLAIM'), falseDone, underClaim: rows.filter(r => r.verdict === 'UNDER_CLAIM').length, rows };
 }
-
-/** One honest line for a human, derived only from receipts. */
-export function summarize(receipts) {
-  const by = s => receipts.filter(r => r.status === s).length;
-  const v = by(STATUS.VERIFIED), u = by(STATUS.UNVERIFIED), b = by(STATUS.BLOCKED);
+export function summarize(receipts, authority = defaultAuthority) {
+  const trusted = receipts.filter(r => authority.verify(r));
+  const by = s => trusted.filter(r => r.status === s).length;
+  const v = by(STATUS.VERIFIED), u = by(STATUS.UNVERIFIED) + receipts.length - trusted.length, b = by(STATUS.BLOCKED);
   if (receipts.length && v === receipts.length) return `DONE: ${v}/${receipts.length} verified by readback.`;
   return `NOT DONE: ${v} verified, ${u} unverified, ${b} blocked (of ${receipts.length}).`;
 }

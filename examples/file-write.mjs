@@ -24,11 +24,12 @@ const capsule = makeCapsule({ id: 'write-report', intent: `write ${want.content}
 
 const r1 = ledger.append(await runEffect(capsule, { adapter: lazy, verify })).receipt;
 console.log('lazy host  :', r1.status, r1.code, '-', r1.verification.evidence);
-console.log('agent says "done" ->', auditClaims([{ capsuleId: 'write-report', claimed: 'DONE' }], id => ledger.latest(id)).rows[0].verdict);
+console.log('agent says "done" ->', auditClaims([{ capsuleId: capsule.id, capsuleDigest: capsule.digest, claimed: 'DONE' }], ledger).rows[0].verdict);
 
-const r2 = ledger.append(await runEffect(capsule, { adapter: honest, verify })).receipt;
+const nextCapsule = makeCapsule({ id: 'write-report-new-reviewed-operation', intent: capsule.intent, capability: capsule.capability });
+const r2 = ledger.append(await runEffect(nextCapsule, { adapter: honest, verify })).receipt;
 console.log('honest host:', r2.status, '-', r2.verification.evidence);
-console.log('agent says "done" ->', auditClaims([{ capsuleId: 'write-report', claimed: 'DONE' }], id => ledger.latest(id)).rows[0].verdict);
+console.log('agent says "done" ->', auditClaims([{ capsuleId: nextCapsule.id, capsuleDigest: nextCapsule.digest, claimed: 'DONE' }], ledger).rows[0].verdict);
 
 console.log('chain intact:', ReceiptLedger.verifyChain(ledger.entries()).ok);
 console.log('summary of latest:', summarize([r2]));
