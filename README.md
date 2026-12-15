@@ -40,7 +40,7 @@ const ledger = new ReceiptLedger();
 ledger.append(receipt);
 
 // The agent's final message is audited before a human ever sees it:
-auditClaims([{ capsuleId: 'write-report', claimed: 'DONE' }], id => ledger.latest(id));
+auditClaims([{ capsuleId: capsule.id, capsuleDigest: capsule.digest, claimed: 'DONE' }], ledger);
 // -> { ok: false, falseDone: 1, ... } if the readback failed
 ```
 
@@ -63,6 +63,26 @@ chain intact: true
 ```
 npm test        # node:test, no dependencies, Node >= 18
 ```
+
+## Host integration and trust model
+
+- `auditClaims(claims, ledger)` replaces the legacy arbitrary lookup callback. Supply the expected capsule digest from the host's own goal registry; unbound claims and unknown statuses cannot pass.
+- `createReceiptAuthority(key)` accepts a host-provisioned secret of at least 32 bytes. Keep it out of model inputs, adapter/tool payloads and logs. Pass the same trusted authority as `runEffect(capsule, { authority, ... })` and `new ReceiptLedger({ authority })`. The default is an ephemeral process-local key for simple local use; it is intentionally unsuitable for verifying records after restart. Never expose authority issuing methods to an agent or untrusted caller. The verifier implementation and returned evidence remain the trusted proof boundary.
+- Ledger append authenticates the complete receipt; it snapshots data and checks chain plus signatures on read. An HMAC authenticates the host, not the real-world effect itself. The host still needs an independent verifier and an external monotonic/signed chain anchor for detecting complete log replacement or truncation.
+- `runEffect` claims a capsule ID before executing. Reusing an ID for different content is blocked. Reusing the same ID returns an authenticated cached receipt or `RECONCILIATION_REQUIRED`; it never executes twice automatically. Local default is an in-process registry. External and paid effects need an explicit durable registry:
+
+```js
+import { FileOperationRegistry, createReceiptAuthority } from 'agent-receipts';
+// secret and registryDirectory are provisioned by the trusted host.
+const authority = createReceiptAuthority(secret);
+const operations = new FileOperationRegistry(registryDirectory);
+const result = await runEffect(capsule, { adapter, verify, authorize, authority, operations });
+const ledger = new ReceiptLedger({ authority });
+ledger.append(result);
+```
+
+- The file registry expects a host-owned private directory on durable local storage shared by cooperating workers, supporting exclusive atomic hard links and directory fsync. Do not use an ephemeral serverless filesystem or untrusted shared mount. Deploy a durable transactional storage adapter before multi-host operation. Interrupted claims intentionally remain pending; reconcile by verified readback before authorizing a new task. Do not simply delete a pending claim. Provider-side idempotency keys and a durable store are still required for multi-host/external guarantees. Exactly once is not promised.
+- Old unsigned receipts cannot be promoted to authenticated evidence. Preserve historical records separately and re-verify effects if they matter. This revision intentionally changes the claims interface and durable-side-effect requirements. A deployment migration must update callers first.
 
 ## Design notes
 

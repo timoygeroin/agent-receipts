@@ -1,12 +1,13 @@
 import { reviveCapsule } from './capsule.mjs';
 
-export const RECEIPT_SCHEMA = 'agent-receipts.receipt.v1';
-export const STATUS = Object.freeze({ VERIFIED: 'VERIFIED', UNVERIFIED: 'UNVERIFIED', BLOCKED: 'BLOCKED' });
+import { defaultAuthority, freezeDeep, RECEIPT_SCHEMA, STATUS } from './attestation.mjs';
+import { defaultOperations } from './operations.mjs';
+export { RECEIPT_SCHEMA, STATUS };
 
-const receipt = (capsule, status, code, extra = {}) => Object.freeze({
+const makeReceipt = (authority, capsule, status, code, extra = {}) => authority.issue({
   schema: RECEIPT_SCHEMA,
-  capsuleId: capsule?.id ?? null,
-  capsuleDigest: capsule?.digest ?? null,
+  capsuleId: typeof capsule?.id === 'string' && capsule.id.trim() ? capsule.id : null,
+  capsuleDigest: typeof capsule?.digest === 'string' && /^[a-f0-9]{64}$/.test(capsule.digest) ? capsule.digest : null,
   status,
   code,
   host: null,
@@ -26,11 +27,12 @@ const receipt = (capsule, status, code, extra = {}) => Object.freeze({
  * Only VERIFIED means "done". Exceptions after execute() are UNVERIFIED, never success:
  * the effect may have happened anyway.
  */
-export async function runEffect(rawCapsule, { adapter, verify, authorize } = {}) {
+export async function runEffect(rawCapsule, { adapter, verify, authorize, authority = defaultAuthority, operations = defaultOperations } = {}) {
+  const receipt = (...args) => makeReceipt(authority, ...args);
   const capsule = reviveCapsule(rawCapsule);
   if (!capsule) return receipt(rawCapsule, STATUS.BLOCKED, 'INVALID_OR_TAMPERED_CAPSULE');
   const host = typeof adapter?.id === 'string' ? adapter.id : null;
-  if (!host || typeof adapter.execute !== 'function' || !Array.isArray(adapter.capabilities)) {
+  if (!host?.trim() || typeof adapter.execute !== 'function' || !Array.isArray(adapter.capabilities)) {
     return receipt(capsule, STATUS.BLOCKED, 'HOST_INVALID');
   }
   if (!adapter.capabilities.includes(capsule.capability)) return receipt(capsule, STATUS.BLOCKED, 'CAPABILITY_UNAVAILABLE', { host });
@@ -48,20 +50,37 @@ export async function runEffect(rawCapsule, { adapter, verify, authorize } = {})
     if (!approved) return receipt(capsule, STATUS.BLOCKED, 'AUTHORIZATION_REQUIRED', { host, estimatedCostUsd: cost });
   }
 
+  if ((capsule.sideEffect === 'external' || cost > 0) && operations?.durable !== true) {
+    return receipt(capsule, STATUS.BLOCKED, 'DURABLE_REGISTRY_REQUIRED', { host, estimatedCostUsd: cost });
+  }
+  let claim;
+  try { claim = operations.claim(capsule); } catch {
+    return receipt(capsule, STATUS.BLOCKED, 'OPERATION_REGISTRY_UNAVAILABLE', { host, estimatedCostUsd: cost });
+  }
+  if (claim?.conflict) return receipt(capsule, STATUS.BLOCKED, 'IDEMPOTENCY_CONFLICT', { host, estimatedCostUsd: cost });
+  if (claim?.fresh !== true) {
+    const previous = claim?.receipt;
+    if (authority.verify(previous) && previous.capsuleId === capsule.id && previous.capsuleDigest === capsule.digest) return freezeDeep(structuredClone(previous));
+    return receipt(capsule, STATUS.UNVERIFIED, 'RECONCILIATION_REQUIRED', { host, estimatedCostUsd: cost });
+  }
+  const finish = (r) => {
+    try { operations.complete(capsule, r); return r; }
+    catch { return receipt(capsule, STATUS.UNVERIFIED, 'RECEIPT_PERSISTENCE_FAILED', { host, estimatedCostUsd: cost }); }
+  };
   let result;
   try { result = await adapter.execute(capsule); } catch (error) {
-    return receipt(capsule, STATUS.UNVERIFIED, 'EXECUTION_AMBIGUOUS', {
+    return finish(receipt(capsule, STATUS.UNVERIFIED, 'EXECUTION_AMBIGUOUS', {
       host, estimatedCostUsd: cost, error: String(error?.message ?? error),
-    });
+    }));
   }
 
   let v;
   try { v = await verify({ capsule, host, result }); } catch (error) { v = { ok: false, evidence: `verifier threw: ${error?.message ?? error}` }; }
   const evidence = typeof v?.evidence === 'string' ? v.evidence.slice(0, 2000) : '';
   if (v?.ok !== true || !evidence.trim()) {
-    return receipt(capsule, STATUS.UNVERIFIED, 'READBACK_FAILED', {
-      host, estimatedCostUsd: cost, verification: { ok: false, evidence: evidence || 'no independent readback' },
-    });
+    return finish(receipt(capsule, STATUS.UNVERIFIED, 'READBACK_FAILED', {
+      host, estimatedCostUsd: cost, verification: { ok: false, evidence: evidence.trim() ? evidence : 'no independent readback' },
+    }));
   }
-  return receipt(capsule, STATUS.VERIFIED, null, { host, estimatedCostUsd: cost, verification: { ok: true, evidence } });
+  return finish(receipt(capsule, STATUS.VERIFIED, null, { host, estimatedCostUsd: cost, verification: { ok: true, evidence } }));
 }
